@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Katzenpost mixnet, live</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f5f1; --ink: #1d1d1f; --dim: #6b6b70; --line: #d5d3cc; --panel: #ffffffcc;
+    --fwd: #7d7d85; --client: #1f6feb; --decoy: #c77700; --reply: #1a8a4a; --box: #8a3ffc; --drop: #d1242f;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #121316; --ink: #ececf0; --dim: #9a9aa3; --line: #33353c; --panel: #1b1d22cc;
+      --fwd: #9c9ca8; --client: #6aa7ff; --decoy: #f0a63a; --reply: #4fd08a; --box: #b690ff; --drop: #ff6b6b;
+    }
+  }
+  html, body { height: 100%; margin: 0; }
+  body { background: var(--bg); color: var(--ink); font: 15px/1.45 system-ui, sans-serif; overflow: hidden; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; }
+  header, footer { position: fixed; left: 0; right: 0; display: flex; gap: 8px 20px; align-items: center;
+    flex-wrap: wrap; padding: 10px 16px; z-index: 1; }
+  header { top: 0; }
+  footer { bottom: 0; color: var(--dim); }
+  h1 { font-size: 18px; font-weight: 600; margin: 0; }
+  #status { color: var(--dim); font-variant-numeric: tabular-nums; }
+  .spacer { flex: 1; }
+  button { font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line);
+    padding: 4px 11px; border-radius: 7px; cursor: pointer; }
+  button[aria-pressed=true] { border-color: var(--ink); font-weight: 600; }
+  button:focus-visible { outline: 2px solid var(--client); outline-offset: 1px; }
+  .key { display: inline-flex; align-items: center; gap: 6px; }
+  .key i { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+</style>
+<header>
+  <h1>Katzenpost mixnet, live</h1>
+  <span id="status" role="status">connecting</span>
+  <span class="spacer"></span>
+  <span id="speeds" role="group" aria-label="Playback speed">
+    <button data-speed="1" aria-pressed="true">Real time</button>
+    <button data-speed="0.2" aria-pressed="false">1/5</button>
+    <button data-speed="0.05" aria-pressed="false">1/20</button>
+    <button data-speed="0.01" aria-pressed="false">1/100</button>
+  </span>
+  <button id="pause" aria-pressed="false">Pause</button>
+</header>
+<canvas id="c" aria-label="Animated map of packets moving between the mixnet's nodes"></canvas>
+<footer>
+  <span>Each dot is one Sphinx packet, coloured by what the node holding it knows:</span>
+  <span class="key"><i style="background:var(--fwd)"></i>forwarded (it cannot tell what)</span>
+  <span class="key"><i style="background:var(--client)"></i>to or from a client</span>
+  <span class="key"><i style="background:var(--decoy)"></i>its own decoy loop</span>
+  <span class="key"><i style="background:var(--reply)"></i>a service's reply</span>
+  <span class="key"><i style="background:var(--box)"></i>Pigeonhole box, courier and replicas</span>
+  <span class="key"><i style="background:none;border:1.5px solid var(--drop)"></i>dropped (held past its deadline)</span>
+</footer>
+<script>
+const canvas = document.getElementById('c'), g = canvas.getContext('2d');
+const FLIGHT = 400;     // ms on screen for a hop, whatever the speed: the real hop takes well under 1ms
+const BEHIND = 600;     // ms the picture runs behind the logs, so events from five files can be put in order
+let W = 0, H = 0, colW = 1, colours = {};
+let nodes = {}, edges = [];             // name -> {name, kind, x, y, pool: Map, sent, rate}
+let pending = [], newest = 0, clock = null, speed = 1, paused = false, last = performance.now();
+let flights = [], pulses = [], hops = 0;
+
+function theme() {
+  const s = getComputedStyle(document.documentElement);
+  for (const k of ['bg', 'ink', 'dim', 'line', 'fwd', 'client', 'decoy', 'reply', 'box', 'drop'])
+    colours[k] = s.getPropertyValue('--' + k).trim();
+}
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', theme);
+theme();
+
+function resize() {
+  const r = devicePixelRatio || 1;
+  W = innerWidth; H = innerHeight;
+  canvas.width = W * r; canvas.height = H * r;
+  g.setTransform(r, 0, 0, r, 0, 0);
+  layout();
+}
+addEventListener('resize', resize);
+
+// Columns left to right: clients, gateways, one per mix layer, service nodes, replicas.
+// The directory authorities sit in a row underneath.
+function setTopology(t) {
+  const old = nodes;
+  nodes = {};
+  const add = n => nodes[n.name] = Object.assign(old[n.name] || {pool: new Map(), sent: 0, rate: 0, drops: 0, dropRate: 0}, n);
+  add({name: 'clients', kind: 'client', layer: 0});
+  t.nodes.forEach(add);
+  edges = t.edges.filter(([a, b]) => nodes[a] && nodes[b]);
+  layout();
+}
+function layout() {
+  const list = Object.values(nodes);
+  const layers = Math.max(1, ...list.filter(n => n.kind == 'mix').map(n => n.layer));
+  const col = n => ({client: 0, gateway: 1, mix: 1 + n.layer, servicenode: layers + 2, replica: layers + 3})[n.kind];
+  colW = W / (layers + 4);
+  const cols = layers + 4, main = list.filter(n => n.kind != 'auth'), auths = list.filter(n => n.kind == 'auth');
+  for (let c = 0; c < cols; c++) {
+    const here = main.filter(n => col(n) == c);
+    here.forEach((n, i) => {
+      n.x = W * (c + 0.5) / cols;
+      n.y = H * (0.43 + (i - (here.length - 1) / 2) * Math.min(0.14, 0.4 / here.length));
+    });
+  }
+  auths.forEach((n, i) => { n.x = W * (0.5 + (i - (auths.length - 1) / 2) * 0.12); n.y = H * 0.84; });
+}
+const radius = () => Math.max(18, Math.min(34, W / 34));
+
+// The path of a hop: straight to the next column, otherwise an arc, so that the way back
+// (last layer to gateway, service node to first layer) does not run through the mixes.
+function control(a, b) {
+  const dx = Math.abs(b.x - a.x);
+  if (dx > 1 && dx < colW * 1.5 || a.kind == 'auth' || b.kind == 'auth') return null;
+  if (dx <= 1) return {x: a.x + radius() * 3, y: (a.y + b.y) / 2};
+  const peak = a.kind == 'servicenode' ? H * 0.14 : H * 0.70;
+  return {x: (a.x + b.x) / 2, y: 2 * peak - (a.y + b.y) / 2};
+}
+function along(f, u) {
+  if (!f.c) return [f.x0 + (f.x1 - f.x0) * u, f.y0 + (f.y1 - f.y0) * u];
+  const v = 1 - u;
+  return [v * v * f.x0 + 2 * v * u * f.c.x + u * u * f.x1, v * v * f.y0 + 2 * v * u * f.c.y + u * u * f.y1];
+}
+function spot(n) {      // a random place inside a node's circle
+  const a = Math.random() * 6.283, d = Math.sqrt(Math.random()) * (radius() - 6);
+  return [Math.cos(a) * d, Math.sin(a) * d];
+}
+function fly(from, to, kind, start, now) {
+  const a = nodes[from], b = nodes[to];
+  if (!a || !b) return;
+  const [sx, sy] = start || [0, 0], [ex, ey] = spot(b);
+  flights.push({x0: a.x + sx, y0: a.y + sy, x1: b.x + ex, y1: b.y + ey, c: control(a, b), kind, t: now});
+}
+
+// One event from a node's log: [ms of day, type, node, ...]. See viz.py for where each comes from.
+function play(e, now) {
+  const [t, type, name, id, arg] = e, n = nodes[name];
+  if (!n) return;
+  if (type == 'i') {                    // took a packet in from a peer
+    n.pool.set(id, {kind: arg == 'client' ? 'client' : 'fwd', at: spot(n), t});
+    if (arg == 'client') fly('clients', name, 'client', null, now);
+  } else if (type == 'd' || type == 'r') {  // made a packet itself: a decoy loop, or a service's reply
+    n.pool.set(id, {kind: type == 'd' ? 'decoy' : 'reply', at: spot(n), t});
+  } else if (type == 'o') {             // sent it on
+    const p = n.pool.get(id);
+    n.pool.delete(id);
+    fly(name, arg, p ? p.kind : 'fwd', p && p.at, now);
+  } else if (type == 'x') {             // the packet ends here
+    const p = n.pool.get(id);
+    n.pool.delete(id);
+    if (arg == 'drop') { pulses.push({n, kind: 'drop', t: now}); return; }
+    if (arg == 'user') fly(name, 'clients', 'client', p && p.at, now);   // spooled for a client to collect
+    else pulses.push({n, kind: arg == 'decoy' ? 'decoy' : 'reply', t: now});
+  } else if (type == 'c') {             // a Pigeonhole box between the courier and a replica, or two replicas
+    fly(name, id, 'box', null, now);
+  } else if (type == 'p') {             // a node calling a directory authority
+    if (nodes[id]) pulses.push({n, to: nodes[id], kind: 'dim', t: now});
+  }
+}
+
+function frame(now) {
+  const dt = Math.min(now - last, 250);
+  last = now;
+  if (clock === null && pending.length) clock = newest - BEHIND;
+  if (clock !== null && !paused) clock += dt * speed;
+  // Slowed down, the picture falls behind the logs: after a few seconds it jumps to the present.
+  if (clock !== null && !paused && newest - clock > (speed == 1 ? 3000 : 8000)) {
+    clock = newest - BEHIND;
+    pending = pending.filter(e => e[0] > clock);
+    for (const n of Object.values(nodes)) n.pool.clear();
+  }
+  let k = 0;
+  while (k < pending.length && pending[k][0] <= clock) play(pending[k++], now);
+  if (k) pending.splice(0, k);
+
+  g.clearRect(0, 0, W, H);
+  const R = radius();
+  g.lineWidth = 1; g.strokeStyle = colours.line;
+  const drawn = edges.concat(Object.values(nodes).filter(n => n.kind == 'gateway').map(n => ['clients', n.name]),
+    Object.values(nodes).filter(n => n.kind == 'replica').flatMap(r =>
+      Object.values(nodes).filter(n => n.kind == 'servicenode').map(s => [s.name, r.name])));
+  for (const [an, bn] of drawn) {
+    const a = nodes[an], b = nodes[bn], c = control(a, b);
+    g.beginPath(); g.moveTo(a.x, a.y);
+    c ? g.quadraticCurveTo(c.x, c.y, b.x, b.y) : g.lineTo(b.x, b.y);
+    g.stroke();
+  }
+  for (let i = pulses.length - 1; i >= 0; i--) {
+    const p = pulses[i], u = (now - p.t) / 500;
+    if (u >= 1) { pulses[i] = pulses[pulses.length - 1]; pulses.pop(); continue; }
+    g.globalAlpha = 1 - u; g.strokeStyle = colours[p.kind]; g.beginPath();
+    if (p.to) { g.moveTo(p.n.x, p.n.y); g.lineTo(p.to.x, p.to.y); }
+    else g.arc(p.n.x, p.n.y, R + u * 14, 0, 6.283);
+    g.stroke();
+  }
+  g.globalAlpha = 1;
+  for (const n of Object.values(nodes)) {
+    g.beginPath(); g.arc(n.x, n.y, R, 0, 6.283);
+    g.fillStyle = colours.bg; g.fill();
+    g.strokeStyle = colours.dim; g.lineWidth = 1.5; g.stroke();
+    for (const [id, p] of n.pool) {
+      if (clock - p.t > 10000) { n.pool.delete(id); continue; }    // dropped, or we missed it leaving
+      g.fillStyle = colours[p.kind];
+      g.beginPath(); g.arc(n.x + p.at[0], n.y + p.at[1], 3, 0, 6.283); g.fill();
+    }
+    g.textAlign = 'center'; g.fillStyle = colours.ink; g.font = '600 15px system-ui, sans-serif';
+    g.fillText(n.name, n.x, n.y + R + 20);
+    if (n.kind != 'client' && n.kind != 'auth' && n.kind != 'replica') {
+      g.fillStyle = colours.dim; g.font = '15px system-ui, sans-serif';
+      g.fillText(`${Math.round(n.rate)}/s, holding ${n.pool.size}`, n.x, n.y + R + 40);
+      if (n.dropRate >= 0.5) {
+        g.fillStyle = colours.drop;
+        g.fillText(`dropping ${Math.round(n.dropRate)}/s`, n.x, n.y + R + 60);
+      }
+    }
+  }
+  for (let i = flights.length - 1; i >= 0; i--) {
+    const f = flights[i], u = (now - f.t) / FLIGHT;
+    if (u >= 1) { flights[i] = flights[flights.length - 1]; flights.pop(); continue; }
+    const [x, y] = along(f, u);
+    g.fillStyle = colours[f.kind];
+    g.beginPath(); g.arc(x, y, 3, 0, 6.283); g.fill();
+  }
+  requestAnimationFrame(frame);
+}
+
+// Packets a second, per node and in all, counted as the logs arrive, so slow motion does not change them.
+let ratedAt = null;
+setInterval(() => {
+  if (clock === null || paused) return;
+  const span = (newest - ratedAt) / 1000;
+  if (ratedAt !== null && span > 0) {
+    for (const n of Object.values(nodes)) { n.rate = n.sent / span; n.dropRate = n.drops / span; n.sent = n.drops = 0; }
+    document.getElementById('status').textContent =
+      `${Math.round(hops / span)} hops a second` + (speed < 1 ? `, shown at 1/${Math.round(1 / speed)} speed` : '');
+  } else for (const n of Object.values(nodes)) n.sent = n.drops = 0;
+  hops = 0; ratedAt = newest;
+}, 1000);
+
+for (const b of document.querySelectorAll('#speeds button')) b.onclick = () => {
+  speed = +b.dataset.speed;
+  for (const o of document.querySelectorAll('#speeds button')) o.setAttribute('aria-pressed', o == b);
+};
+document.getElementById('pause').onclick = e => {
+  paused = !paused;
+  e.target.setAttribute('aria-pressed', paused);
+  e.target.textContent = paused ? 'Resume' : 'Pause';
+};
+
+const source = new EventSource('events');
+source.onmessage = m => {
+  const d = JSON.parse(m.data);
+  if (d.topology) setTopology(d.topology);
+  if (d.events && !paused) {
+    for (const e of d.events) {
+      pending.push(e);
+      if (e[0] > newest) newest = e[0];
+      const n = nodes[e[2]];
+      if (n && e[1] == 'o') { n.sent++; hops++; }
+      else if (n && e[1] == 'x') e[4] == 'drop' ? n.drops++ : n.sent++;
+    }
+    pending.sort((a, b) => a[0] - b[0]);
+  }
+};
+source.onerror = () => document.getElementById('status').textContent = 'lost the server (is viz.py running?)';
+
+resize();
+requestAnimationFrame(frame);
+</script>
+</html>
