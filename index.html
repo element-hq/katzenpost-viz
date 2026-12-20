@@ -85,7 +85,7 @@ addEventListener('resize', resize);
 function setTopology(t) {
   const old = nodes;
   nodes = {};
-  const add = n => nodes[n.name] = Object.assign(old[n.name] || {pool: new Map(), sent: 0, rate: 0, drops: 0, dropRate: 0}, n);
+  const add = n => nodes[n.name] = Object.assign(old[n.name] || {pool: new Map(), sent: 0, rate: 0, drops: 0, dropRate: 0, boxesIn: 0, boxesOut: 0}, n);
   add({name: 'clients', kind: 'client', layer: 0});
   t.nodes.forEach(add);
   edges = t.edges.filter(([a, b]) => nodes[a] && nodes[b]);
@@ -130,7 +130,7 @@ function fly(from, to, kind, start, now) {
   const a = nodes[from], b = nodes[to];
   if (!a || !b) return;
   const [sx, sy] = start || [0, 0], [ex, ey] = spot(b);
-  flights.push({x0: a.x + sx, y0: a.y + sy, x1: b.x + ex, y1: b.y + ey, c: control(a, b), kind, t: now});
+  flights.push({x0: a.x + sx, y0: a.y + sy, x1: b.x + ex, y1: b.y + ey, c: control(a, b), kind, t: now, to: b});
 }
 
 // One event from a node's log: [ms of day, type, node, ...]. See viz.py for where each comes from.
@@ -153,7 +153,10 @@ function play(e, now) {
     if (arg == 'user') fly(name, 'clients', 'client', p && p.at, now);   // spooled for a client to collect
     else pulses.push({n, kind: arg == 'decoy' ? 'decoy' : 'reply', t: now});
   } else if (type == 'c') {             // a Pigeonhole box between the courier and a replica, or two replicas
+    // These are a few a second at most, so they are drawn larger and slower than packets, and counted.
     fly(name, id, 'box', null, now);
+    n.boxesOut++;
+    if (nodes[id]) nodes[id].boxesIn++;
   } else if (type == 'p') {             // a node calling a directory authority
     if (nodes[id]) pulses.push({n, to: nodes[id], kind: 'dim', t: now});
   }
@@ -206,7 +209,10 @@ function frame(now) {
     }
     g.textAlign = 'center'; g.fillStyle = colours.ink; g.font = '600 15px system-ui, sans-serif';
     g.fillText(n.name, n.x, n.y + R + 20);
-    if (n.kind != 'client' && n.kind != 'auth' && n.kind != 'replica') {
+    if (n.kind == 'replica') {
+      g.fillStyle = colours.dim; g.font = '15px system-ui, sans-serif';
+      g.fillText(`${n.boxesIn} in, ${n.boxesOut} out`, n.x, n.y + R + 40);
+    } else if (n.kind != 'client' && n.kind != 'auth') {
       g.fillStyle = colours.dim; g.font = '15px system-ui, sans-serif';
       g.fillText(`${Math.round(n.rate)}/s, holding ${n.pool.size}`, n.x, n.y + R + 40);
       if (n.dropRate >= 0.5) {
@@ -216,11 +222,14 @@ function frame(now) {
     }
   }
   for (let i = flights.length - 1; i >= 0; i--) {
-    const f = flights[i], u = (now - f.t) / FLIGHT;
-    if (u >= 1) { flights[i] = flights[flights.length - 1]; flights.pop(); continue; }
+    const f = flights[i], box = f.kind == 'box', u = (now - f.t) / (box ? FLIGHT * 3 : FLIGHT);
+    if (u >= 1) {
+      if (box) pulses.push({n: f.to, kind: 'box', t: now});
+      flights[i] = flights[flights.length - 1]; flights.pop(); continue;
+    }
     const [x, y] = along(f, u);
     g.fillStyle = colours[f.kind];
-    g.beginPath(); g.arc(x, y, 3, 0, 6.283); g.fill();
+    g.beginPath(); g.arc(x, y, box ? 6 : 3, 0, 6.283); g.fill();
   }
   requestAnimationFrame(frame);
 }

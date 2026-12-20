@@ -35,7 +35,7 @@ RULES = [(re.compile(p), k) for p, k in [
     (r"Sending message to (?:first|second) replica ID (\d+)", "to_replica"),
     (r"CacheReply called with .* from replica ID: (\d+)", "from_replica"),
     (r"destToNodeID: dest=(\d+) mapped to replica (\S+)", "replica_name"),
-    (r"Dispatching command type \S+ to peer ([0-9a-f]+)", "replicate"),
+    (r"Dispatching command type \S+ to peer &?([0-9a-f]+)", "replicate"),
 ]]
 # A cheap test that skips the nine in ten lines no rule wants, before any regex runs.
 WANTED = ("Handing off", "Sent packet", "Dispatching", "Dropping", "Peer: '", "New ", "established",
@@ -239,6 +239,7 @@ def selftest():
     assert mix.line("00:00:00.003 DEBU outgoing:1: Dropping packet: 6 (Deadline blown by 2.1ms)") == [3, "x", "mix1", 6, "drop"]
     sn = Node("servicenode1")
     assert sn.line("00:00:00.002 DEBU courier: handleCourierEnvelope: Sending message to first replica ID 1") == [2, "c", "servicenode1", "replica2"]
+    assert Node("replica1").line("00:00:00.004 DEBU replica Connector: Dispatching command type *commands.ReplicaWrite to peer &ee") == [4, "c", "replica1", "mix2"]
     edges.add(("gateway1", "mix1")), edges.add(("mix2", "mix3"))
     layers = {n["name"]: n["layer"] for n in topology(["gateway1", "mix1", "mix2", "mix3"])["nodes"]}
     assert layers == {"gateway1": 0, "mix1": 1, "mix2": 2, "mix3": 3}, layers
