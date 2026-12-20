@@ -52,6 +52,7 @@
   <span class="key"><i style="background:var(--decoy)"></i>its own decoy loop</span>
   <span class="key"><i style="background:var(--reply)"></i>a service's reply</span>
   <span class="key"><i style="background:var(--box)"></i>Pigeonhole box, courier and replicas</span>
+  <span class="key"><i style="background:var(--box);opacity:.4;width:6px;height:6px"></i>cover between courier and replicas (only they can tell it from a box)</span>
   <span class="key"><i style="background:none;border:1.5px solid var(--drop)"></i>dropped (held past its deadline)</span>
 </footer>
 <script>
@@ -130,7 +131,7 @@ function fly(from, to, kind, start, now) {
   const a = nodes[from], b = nodes[to];
   if (!a || !b) return;
   const [sx, sy] = start || [0, 0], [ex, ey] = spot(b);
-  flights.push({x0: a.x + sx, y0: a.y + sy, x1: b.x + ex, y1: b.y + ey, c: control(a, b), kind, t: now, to: b});
+  flights.push({x0: a.x + sx, y0: a.y + sy, x1: b.x + ex, y1: b.y + ey, c: control(a, b), kind, t: now, to: b, from});
 }
 
 // One event from a node's log: [ms of day, type, node, ...]. See viz.py for where each comes from.
@@ -225,12 +226,17 @@ function frame(now) {
     const f = flights[i], box = f.kind == 'box', u = (now - f.t) / (box ? FLIGHT * 3 : FLIGHT);
     if (u >= 1) {
       if (box) pulses.push({n: f.to, kind: 'box', t: now});
-      flights[i] = flights[flights.length - 1]; flights.pop(); continue;
+      flights[i] = flights[flights.length - 1]; flights.pop();
+      // A replica answers every decoy with a decoy, as it answers every box.
+      if (f.kind == 'cover' && !f.back) { fly(f.to.name, f.from, 'cover', null, now); flights[flights.length - 1].back = true; }
+      continue;
     }
-    const [x, y] = along(f, u);
-    g.fillStyle = colours[f.kind];
-    g.beginPath(); g.arc(x, y, box ? 6 : 3, 0, 6.283); g.fill();
+    const [x, y] = along(f, u), faint = f.kind == 'cover';
+    g.globalAlpha = faint ? 0.4 : 1;
+    g.fillStyle = colours[faint ? 'box' : f.kind];
+    g.beginPath(); g.arc(x, y, box ? 6 : faint ? 2 : 3, 0, 6.283); g.fill();
   }
+  g.globalAlpha = 1;
   requestAnimationFrame(frame);
 }
 
@@ -261,6 +267,16 @@ const source = new EventSource('events');
 source.onmessage = m => {
   const d = JSON.parse(m.data);
   if (d.topology) setTopology(d.topology);
+  if (d.cover && !paused) {
+    // Counted over the last second or so, not timed: spread over as long again. Slowed down,
+    // proportionally fewer are drawn, as with everything else.
+    for (const [a, b, n] of d.cover) {
+      const many = n * speed;
+      for (let i = 0; i < many; i++)
+        if (i + 1 <= many || Math.random() < many - i)
+          setTimeout(() => paused || fly(a, b, 'cover', null, performance.now()), Math.random() * d.ms);
+    }
+  }
   if (d.events && !paused) {
     for (const e of d.events) {
       pending.push(e);

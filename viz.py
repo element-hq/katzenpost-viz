@@ -8,8 +8,13 @@ Every node of the docker mixnet logs each packet it takes in, holds and sends on
 which the Makefile's configs set). This tails those logs and streams the events to index.html.
 Packet numbers are local to a node, so a packet can be followed through one node and no further:
 the picture shows what each node sees, which is the point of a mixnet.
+
+The courier and the replicas also send each other cover: a command goes out on each of their links
+on a Poisson clock, a decoy whenever no real one is waiting. Decoys are counted, not logged, so the
+counts are read once a second from each node's Prometheus endpoint (through `docker exec`, as the
+endpoints are not published to the host) and drawn faintly: what somebody watching the wire sees.
 """
-import glob, json, os, queue, re, sys, threading, time
+import glob, json, os, queue, re, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -143,6 +148,65 @@ def tail(node, path):
             pending.extend(events)
 
 
+COVER = ("katzenpost_courier_decoys_sent_total", "katzenpost_replica_outgoing_decoys_sent_total")
+
+
+def decoys(text):
+    """How many decoys a courier or replica says it has sent to replicas, from its metrics page."""
+    for line in text.splitlines():
+        name, _, value = line.partition(" ")
+        if name in COVER:
+            return float(value)
+
+
+def cover(root, names):
+    """Once a second, tell every open page how many decoys went down each link since the last look."""
+    replicas = [n for n in names if n.startswith("replica")]
+    sources = {}    # node -> (container, metrics address)
+    try:
+        running = subprocess.run(["docker", "ps", "--format", "{{.Names}}"], capture_output=True,
+                                 text=True, timeout=10).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        running = []
+    for path in glob.glob(os.path.join(root, "*", "replica.toml")) + \
+            glob.glob(os.path.join(root, "*", "courier", "courier.toml")):
+        node = os.path.relpath(path, root).split(os.sep)[0]
+        m = re.search(r'MetricsAddress\s*=\s*"([^"]+)"', open(path).read())
+        container = next((c for c in running if "-%s-" % node in c), None)
+        if m and container and node in names:
+            sources[node] = (container, m.group(1))
+    if not sources:
+        print("no cover traffic will be drawn: found no running container with a metrics address")
+        return
+    seen, then = {}, time.time()
+    while True:
+        time.sleep(1)
+        links = []
+        for node, (container, address) in sources.items():
+            try:
+                text = subprocess.run(["docker", "exec", container, "wget", "-qO-", "http://%s/metrics" % address],
+                                      capture_output=True, text=True, timeout=5).stdout
+            except (OSError, subprocess.SubprocessError):
+                continue
+            total = decoys(text)
+            if total is None:
+                continue
+            sent, seen[node] = total - seen.get(node, total), total
+            peers = [r for r in replicas if r != node]
+            # ponytail: the counters are per node, not per link, so a node's decoys are shared out
+            # evenly among the replicas it talks to (each link runs at the same rate, LambdaR)
+            if sent > 0 and peers:      # a restarted node counts from nought again: skip that look
+                links += [[node, r, sent / len(peers)] for r in peers]
+        now = time.time()
+        msg = json.dumps({"cover": links, "ms": round((now - then) * 1000)}, separators=(",", ":"))
+        then = now
+        for q in list(subscribers):
+            try:
+                q.put_nowait(msg)
+            except queue.Full:
+                pass
+
+
 def topology(names):
     """Nodes with their kind and, for mixes, their layer: hops from a gateway along the edges."""
     with lock:
@@ -240,6 +304,8 @@ def selftest():
     sn = Node("servicenode1")
     assert sn.line("00:00:00.002 DEBU courier: handleCourierEnvelope: Sending message to first replica ID 1") == [2, "c", "servicenode1", "replica2"]
     assert Node("replica1").line("00:00:00.004 DEBU replica Connector: Dispatching command type *commands.ReplicaWrite to peer &ee") == [4, "c", "replica1", "mix2"]
+    assert decoys("# HELP x\nkatzenpost_courier_messages_sent_total 9\nkatzenpost_courier_decoys_sent_total 2.5e+03\n") == 2500
+    assert decoys("katzenpost_replica_incoming_decoys_received_total 7\n") is None
     edges.add(("gateway1", "mix1")), edges.add(("mix2", "mix3"))
     layers = {n["name"]: n["layer"] for n in topology(["gateway1", "mix1", "mix2", "mix3"])["nodes"]}
     assert layers == {"gateway1": 0, "mix1": 1, "mix2": 2, "mix3": 3}, layers
@@ -263,5 +329,6 @@ if __name__ == "__main__":
     for _ in found:     # every log's connections are known before any packet is reported
         ready.acquire()
     threading.Thread(target=flush, args=(sorted(nodes),), daemon=True).start()
+    threading.Thread(target=cover, args=(root, sorted(nodes)), daemon=True).start()
     print("http://127.0.0.1:%d" % port)
     ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
