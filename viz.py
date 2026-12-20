@@ -119,15 +119,16 @@ def logs(root):
     return found
 
 
+def learn(node, lines):
+    """Take only the connections from these raw lines: a test on the bytes, far cheaper than line()."""
+    for raw in lines:
+        if b"Peer: '" in raw or b"New " in raw or b"destToNodeID" in raw:
+            node.line(raw.decode("utf-8", "replace"), live=False)
+
+
 def tail(node, path):
     """Learn the connections from what is already in the log, then follow it for good."""
-    with open(path, "rb") as f:
-        for raw in f:
-            if b"Peer: '" in raw or b"New " in raw or b"destToNodeID" in raw:
-                node.line(raw.decode("utf-8", "replace"), live=False)
-        pos = f.tell()
-    ready.release()
-    buf = b""
+    pos, buf, live = 0, b"", False
     while True:
         try:
             # Reopened when the rig is rebuilt (`local.sh clean-local` makes new files).
@@ -139,13 +140,25 @@ def tail(node, path):
                 pos = f.tell()
         except OSError:
             chunk = b""
-        if not chunk:
-            time.sleep(0.05)
-            continue
-        *lines, buf = (buf + chunk).split(b"\n")
-        events = [e for e in (node.line(l.decode("utf-8", "replace")) for l in lines) if e]
-        with lock:
-            pending.extend(events)
+        if chunk:
+            *lines, buf = (buf + chunk).split(b"\n")
+            # A log can hold gigabytes with no newline (a hole of NULs, left where a node went on
+            # writing at its old offset after the file was cut short). Read as one line that took
+            # gigabytes of memory for good, and made every `docker exec` in cover() a slow fork.
+            if len(buf) > 1 << 20:
+                buf = b""
+            if live and subscribers:
+                events = [e for e in (node.line(l.decode("utf-8", "replace")) for l in lines) if e]
+                with lock:
+                    pending.extend(events)
+            else:   # the backlog, or no page is open: parsing every packet for nobody costs CPU
+                learn(node, lines)
+        # Sleep unless a full chunk says there is more waiting.
+        if len(chunk) < 1 << 20:
+            if not live:
+                live = True
+                ready.release()
+            time.sleep(0.05 if subscribers else 1)
 
 
 COVER = ("katzenpost_courier_decoys_sent_total", "katzenpost_replica_outgoing_decoys_sent_total")
@@ -181,6 +194,9 @@ def cover(root, names):
     seen, then = {}, time.time()
     while True:
         time.sleep(1)
+        if not subscribers:     # no page is open: no `docker exec` per node per second either
+            seen, then = {}, time.time()
+            continue
         links = []
         for node, (container, address) in sources.items():
             try:
