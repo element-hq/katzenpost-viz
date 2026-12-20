@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Live picture of the local Katzenpost mixnet (katzenpost/local.sh), from the nodes' own debug logs.
+"""Live picture of the local Katzenpost mixnet (the docker fastnet rig), from the nodes' own debug logs.
 
-    katzenpost/viz/viz.py [fastnet dir] [port]      # then open http://127.0.0.1:8470
-    katzenpost/viz/viz.py --selftest
+    ./viz.py [fastnet dir] [port]      # then open http://127.0.0.1:8470
+    ./viz.py --selftest
 
 Every node of the docker mixnet logs each packet it takes in, holds and sends on (Level = DEBUG,
 which the Makefile's configs set). This tails those logs and streams the events to index.html.
@@ -332,7 +332,7 @@ if __name__ == "__main__":
     if "--selftest" in sys.argv:
         selftest()
         sys.exit()
-    root = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "..", "src", "docker", "fastnet")
+    root = sys.argv[1] if len(sys.argv) > 1 else "."
     port = int(sys.argv[2]) if len(sys.argv) > 2 else 8470
     found = logs(root)
     if not found:
