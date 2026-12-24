@@ -27,3 +27,7 @@ and jumps to the present every few seconds. A hop's flight is drawn over 400ms w
 the real one being instant.
 
 With no page open the script neither parses packets nor polls the metrics.
+
+## Licence
+
+[Apache-2.0](LICENSE).
